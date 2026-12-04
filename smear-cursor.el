@@ -103,119 +103,167 @@
    smear-cursor-lv4 smear-cursor-lv5 smear-cursor-lv6]
   "Face names for smear gradient, head (bright) to tail (dim).")
 
-(defvar smear-cursor--prev-pos nil
-  "Previous cursor position as (buffer line col), or nil.")
+(defvar smear-cursor--previous nil
+  "Previous cursor point and window context.")
 
 (defvar smear-cursor--entries nil
-  "Alist of (overlay . t-val) pairs sorted ascending by t-val.")
+  "Alist of (overlay . progress) pairs sorted from tail to head.")
 
 (defvar smear-cursor--timer nil
   "Active timer for progressive smear erasure.")
+
+(defun smear-cursor--context (window)
+  "Return the buffer and viewport state of WINDOW."
+  (with-current-buffer (window-buffer window)
+    (list window (current-buffer) (window-start window) (window-hscroll window)
+          (buffer-chars-modified-tick) (point-min) (point-max))))
 
 (defun smear-cursor--stop ()
   "Cancel the animation timer and remove all smear overlays."
   (when smear-cursor--timer
     (cancel-timer smear-cursor--timer)
     (setq smear-cursor--timer nil))
+  (let ((buffer (nth 2 smear-cursor--previous)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (remove-hook 'kill-buffer-hook #'smear-cursor--stop t)
+        (remove-hook 'change-major-mode-hook #'smear-cursor--stop t))))
   (dolist (entry smear-cursor--entries)
     (delete-overlay (car entry)))
   (setq smear-cursor--entries nil))
 
-(defun smear-cursor--erase (_timer)
-  "Erase approximately one third of remaining smear overlays."
-  (if (null smear-cursor--entries)
-      (smear-cursor--stop)
-    (let* ((total (length smear-cursor--entries))
-           (n     (min total (max 5 (ceiling (/ total 3.0))))))
-      (dotimes (i n)
-        (delete-overlay (car (nth i smear-cursor--entries))))
-      (setq smear-cursor--entries (nthcdr n smear-cursor--entries))
-      (when (null smear-cursor--entries)
-        (smear-cursor--stop)))))
+(defun smear-cursor--check-context ()
+  "Stop any trail whose window or buffer has changed."
+  (when (and smear-cursor--entries
+             (not (equal (cdr smear-cursor--previous)
+                         (smear-cursor--context (selected-window)))))
+    (smear-cursor--stop)))
 
-(defun smear-cursor--pos-at-line-col (buf line col)
-  "Return position in BUF at LINE (1-based) and COL (0-based), or nil."
-  (with-current-buffer buf
-    (save-excursion
-      (goto-char (point-min))
-      (when (= 0 (forward-line (1- line)))
-        (let ((eol (line-end-position)))
-          (move-to-column col)
-          (when (and (< (point) eol)
-                     (= (current-column) col))
-            (point)))))))
+(defun smear-cursor--on-scroll (window start)
+  "Stop the trail if WINDOW scrolls to a different START."
+  (when (and (eq window (nth 1 smear-cursor--previous))
+             (or (not (eq (window-buffer window) (nth 2 smear-cursor--previous)))
+                 (not (eql start (nth 3 smear-cursor--previous)))))
+    (smear-cursor--stop)))
+
+(defun smear-cursor--erase ()
+  "Erase approximately one third of the remaining smear overlays."
+  (smear-cursor--check-context)
+  (let* ((total (length smear-cursor--entries))
+         (count (min total (max 5 (ceiling total 3)))))
+    (dotimes (_ count)
+      (delete-overlay (car (pop smear-cursor--entries))))
+    (unless smear-cursor--entries
+      (smear-cursor--stop))))
+
+(defun smear-cursor--draw-cell (window row col start-row start-col dy dx length-squared)
+  "Draw the trail at point in WINDOW for ROW and COL.
+START-ROW and START-COL are the tail's coordinates.  DY and DX are the
+aspect-corrected distance components and LENGTH-SQUARED is their squared norm."
+  (let* ((y (* (- row start-row) smear-cursor-aspect))
+         (x (- col start-col))
+         (fraction (/ (+ (* y dy) (* x dx)) length-squared)))
+    (when (<= -0.05 fraction 1.05)
+      (let* ((progress (max 0.0 (min 1.0 fraction)))
+             (py (- y (* progress dy)))
+             (px (- x (* progress dx)))
+             (perpendicular (sqrt (+ (* py py) (* px px))))
+             (width (+ smear-cursor-tail-width
+                       (* progress (- smear-cursor-head-width smear-cursor-tail-width)))))
+        (when (< perpendicular width)
+          (let* ((coverage (/ (- width perpendicular)
+                              (if (> smear-cursor-head-width 0)
+                                  smear-cursor-head-width smear-cursor-tail-width)))
+                 (glyph (aref smear-cursor--eighth-blocks
+                              (min 7 (round (* coverage 7.0)))))
+                 (level (round (* (- 1.0 progress) (1- (length smear-cursor--faces)))))
+                 (overlay (make-overlay (point) (1+ (point)))))
+            (overlay-put overlay 'window window)
+            (overlay-put overlay 'evaporate t)
+            (overlay-put overlay 'display
+                         (propertize glyph 'face (aref smear-cursor--faces level)))
+            (push (cons overlay progress) smear-cursor--entries)))))))
+
+(defun smear-cursor--plain-cell-p ()
+  "Return non-nil if replacing the character at point preserves a text cell."
+  (and (<= 32 (char-after) 126)
+       (not (memq (get-char-code-property (or (char-after (1+ (point))) 0)
+                                         'general-category)
+                  '(Mn Mc Me)))
+       (not (get-char-property (point) 'composition))
+       (not (get-char-property (point) 'display))
+       (not (invisible-p (point)))))
+
+(defun smear-cursor--draw (window from to start end)
+  "Draw a trail in WINDOW from FROM to TO within visible positions START and END."
+  (save-excursion
+    (goto-char start)
+    (let* ((top (line-beginning-position))
+           (r0 (progn (goto-char from) (count-lines top (line-beginning-position))))
+           (c0 (current-column))
+           (r1 (progn (goto-char to) (count-lines top (line-beginning-position))))
+           (c1 (current-column))
+           (dr (- r1 r0))
+           (dx (- c1 c0))
+           (dy (* dr (float smear-cursor-aspect)))
+           (length-squared (+ (* dy dy) (* dx dx)))
+           (width (window-body-width window))
+           (height (window-body-height window))
+           (margin (min width (1+ (ceiling (max 0 smear-cursor-head-width
+                                                smear-cursor-tail-width)))))
+           (first-row (max 0 (- (min r0 r1) margin)))
+           (last-row (+ (max r0 r1) margin))
+           (first-col (max (window-hscroll window) (- (min c0 c1) margin)))
+           (last-col (+ (max c0 c1) margin)))
+      (when (and (>= (+ (* dr dr) (* dx dx)) (expt smear-cursor-min-distance 2))
+                 (> length-squared 0)
+                 (<= (abs dx) width)
+                 (<= (abs dr) height))
+        (goto-char top)
+        (forward-line first-row)
+        (cl-loop for row from first-row to last-row
+                 while (< (point) end) do
+                 (save-excursion
+                   (move-to-column first-col)
+                   (while (and (< (point) end) (not (eolp))
+                               (<= (current-column) last-col))
+                     (when (and (>= (point) start)
+                                (/= (point) from) (/= (point) to)
+                                (smear-cursor--plain-cell-p))
+                       (smear-cursor--draw-cell window row (current-column)
+                                                r0 c0 dy dx length-squared))
+                     (forward-char)))
+                 while (= 0 (forward-line 1)))))))
 
 (defun smear-cursor--on-cursor-moved ()
-  "Detect cursor movement and render a smear trail."
-  (let* ((buf      (current-buffer))
-         (cur-line (line-number-at-pos))
-         (cur-col  (current-column)))
-    (when (and smear-cursor--prev-pos
-               (eq buf (nth 0 smear-cursor--prev-pos)))
-      (let* ((prev-line (nth 1 smear-cursor--prev-pos))
-             (prev-col  (nth 2 smear-cursor--prev-pos))
-             (dr        (- cur-line prev-line))
-             (dc        (- cur-col  prev-col))
-             (dist      (sqrt (+ (* dr dr 1.0) (* dc dc)))))
-        (when (>= dist smear-cursor-min-distance)
-          (smear-cursor--stop)
-          (let* ((r0     (float prev-line))
-                 (c0     (float prev-col))
-                 (r1     (float cur-line))
-                 (c1     (float cur-col))
-                 (dra    (* (- r1 r0) smear-cursor-aspect))
-                 (dca    (- c1 c0))
-                 (len-sq (+ (* dra dra) (* dca dca))))
-            (when (>= len-sq 0.001)
-              (let* ((margin (1+ (ceiling smear-cursor-head-width)))
-                     (rmin   (max 1 (- (min prev-line cur-line) margin)))
-                     (rmax   (+    (max prev-line cur-line) margin))
-                     (cmin   (max 0 (- (min prev-col  cur-col)  margin)))
-                     (cmax   (+    (max prev-col  cur-col)  margin)))
-                (cl-loop for row from rmin to rmax do
-                  (cl-loop for col from cmin to cmax do
-                    (unless (or (and (= row prev-line) (= col prev-col))
-                                (and (= row cur-line)  (= col cur-col)))
-                      (let* ((cr    (float row))
-                             (cc    (float col))
-                             (dqr   (* (- cr r0) smear-cursor-aspect))
-                             (dqc   (- cc c0))
-                             (t-val (/ (+ (* dqr dra) (* dqc dca)) len-sq)))
-                        (when (and (>= t-val -0.05) (<= t-val 1.05))
-                          (let* ((ct     (max 0.0 (min 1.0 t-val)))
-                                 (proj-r (+ r0 (* ct (- r1 r0))))
-                                 (proj-c (+ c0 (* ct (- c1 c0))))
-                                 (pr     (* (- cr proj-r) smear-cursor-aspect))
-                                 (pc     (- cc proj-c))
-                                 (perp   (sqrt (+ (* pr pr) (* pc pc))))
-                                 (hw     (+ smear-cursor-tail-width
-                                            (* (- smear-cursor-head-width
-                                                  smear-cursor-tail-width)
-                                               ct))))
-                            (when (< perp hw)
-                              (let* ((coverage (* (- 1.0 (/ perp hw))
-                                                  (/ hw smear-cursor-head-width)))
-                                     (blk-idx  (max 0 (min 7 (round (* coverage 7.0)))))
-                                     (n-faces  (length smear-cursor--faces))
-                                     (lv       (max 0 (min (1- n-faces)
-                                                           (round (* (- 1.0 ct)
-                                                                     (1- n-faces))))))
-                                     (ch       (aref smear-cursor--eighth-blocks blk-idx))
-                                     (face     (aref smear-cursor--faces lv))
-                                     (pos      (smear-cursor--pos-at-line-col buf row col)))
-                                (when pos
-                                  (let ((ov (make-overlay pos (1+ pos) buf)))
-                                    (overlay-put ov 'display (propertize ch 'face face))
-                                    (push (cons ov ct) smear-cursor--entries))))))))))))
-              (setq smear-cursor--entries
-                    (sort smear-cursor--entries (lambda (a b) (< (cdr a) (cdr b)))))
-              (when smear-cursor--entries
-                (setq smear-cursor--timer
-                      (run-with-timer smear-cursor-erase-interval
-                                      smear-cursor-erase-interval
-                                      #'smear-cursor--erase
-                                      nil))))))))
-    (setq smear-cursor--prev-pos (list buf cur-line cur-col))))
+  "Detect cursor movement and render a smear trail in the selected window."
+  (let* ((window (selected-window))
+         (position (window-point window))
+         (context (smear-cursor--context window))
+         (previous (car smear-cursor--previous))
+         (same-context (equal context (cdr smear-cursor--previous))))
+    (unless (and same-context (= position previous))
+      (smear-cursor--stop)
+      (setq smear-cursor--previous (cons position context))
+      (when (and same-context (not (window-minibuffer-p window)))
+        (with-current-buffer (window-buffer window)
+          (let ((start (window-start window))
+                (end (window-end window t)))
+            (when (and end (<= start previous end) (<= start position end))
+              (unwind-protect
+                  (progn
+                    (smear-cursor--draw window previous position start end)
+                    (when smear-cursor--entries
+                      (setq smear-cursor--entries
+                            (sort smear-cursor--entries (lambda (a b) (< (cdr a) (cdr b)))))
+                      (add-hook 'kill-buffer-hook #'smear-cursor--stop nil t)
+                      (add-hook 'change-major-mode-hook #'smear-cursor--stop nil t)
+                      (setq smear-cursor--timer
+                            (run-with-timer smear-cursor-erase-interval
+                                            smear-cursor-erase-interval
+                                            #'smear-cursor--erase))))
+                (unless smear-cursor--timer
+                  (smear-cursor--stop))))))))))
 
 ;;;###autoload
 (define-minor-mode smear-cursor-mode
@@ -223,10 +271,16 @@
   :global t
   :lighter " Smear"
   (if smear-cursor-mode
-      (add-hook 'post-command-hook #'smear-cursor--on-cursor-moved)
+      (progn
+        (add-hook 'post-command-hook #'smear-cursor--on-cursor-moved)
+        (add-hook 'window-scroll-functions #'smear-cursor--on-scroll)
+        (add-hook 'window-configuration-change-hook #'smear-cursor--check-context)
+        (smear-cursor--on-cursor-moved))
     (remove-hook 'post-command-hook #'smear-cursor--on-cursor-moved)
+    (remove-hook 'window-scroll-functions #'smear-cursor--on-scroll)
+    (remove-hook 'window-configuration-change-hook #'smear-cursor--check-context)
     (smear-cursor--stop)
-    (setq smear-cursor--prev-pos nil)))
+    (setq smear-cursor--previous nil)))
 
 (provide 'smear-cursor)
 

@@ -16,9 +16,6 @@ jobs:
           - '30.2'
           - '31.1'
           - 'snapshot'
-        include:
-          - emacs_version: 'snapshot'
-            allow_failure: true
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: purcell/setup-emacs@v8.0
@@ -30,9 +27,4 @@ jobs:
           echo "$HOME/.keg/bin" >> "$GITHUB_PATH"
 
       - name: Run tests
-        if: matrix.allow_failure != true
-        run: 'make test'
-
-      - name: Run tests (allow failure)
-        if: matrix.allow_failure == true
-        run: 'make test || true'
+        run: make test
