@@ -39,6 +39,8 @@
              (progn
                (switch-to-buffer ,buffer)
                (delete-other-windows)
+               (when noninteractive
+                 (set-frame-size (selected-frame) 80 24))
                (insert ,text)
                (goto-char (point-min))
                (smear-cursor-mode 1)
