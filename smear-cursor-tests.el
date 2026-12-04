@@ -39,12 +39,11 @@
              (progn
                (switch-to-buffer ,buffer)
                (delete-other-windows)
-               (when noninteractive
-                 (set-frame-size (selected-frame) 80 24))
                (insert ,text)
                (goto-char (point-min))
-               (smear-cursor-mode 1)
-               ,@body)
+               (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) 80)))
+                 (smear-cursor-mode 1)
+                 ,@body))
            (smear-cursor-mode -1)
            (when (buffer-live-p ,buffer)
              (kill-buffer ,buffer)))))))
