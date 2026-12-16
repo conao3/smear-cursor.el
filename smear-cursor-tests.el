@@ -95,13 +95,17 @@
        (let ((timer smear-cursor--timer))
          (smear-cursor-mode -1)
          (list (timerp timer) (memq timer timer-list) smear-cursor--timer
+               smear-cursor--previous
+               (memq #'smear-cursor--reset kill-buffer-hook)
+               (memq #'smear-cursor--reset change-major-mode-hook)
                smear-cursor--entries (overlays-in (point-min) (point-max)))))
-     '(t nil nil nil nil))))
+     '(t nil nil nil nil nil nil nil))))
 
 (cort-deftest smear-cursor-tests-switch-window
   '((:equal
      (smear-cursor-tests--with-buffer "abcdefghijk"
        (let ((other (split-window-below)))
+         (smear-cursor-tests--move (point-min))
          (smear-cursor-tests--move (point-max))
          (let ((active (timerp smear-cursor--timer)))
            (select-window other)
@@ -150,5 +154,162 @@
        (list smear-cursor--timer (overlays-in (point-min) (point-max))))
      '(nil nil))))
 
+
+(defun smear-cursor-tests--active-p ()
+  "Return non-nil when a timer and overlays are both active."
+  (and (timerp smear-cursor--timer) (not (null smear-cursor--entries))))
+
+(defun smear-cursor-tests--clean-p (timer overlays)
+  "Return non-nil when TIMER and OVERLAYS have been discarded."
+  (and (not (memq timer timer-list))
+       (cl-every (lambda (overlay) (not (overlay-buffer overlay))) overlays)
+       (not (or smear-cursor--timer smear-cursor--entries smear-cursor--previous))))
+
+(cort-deftest smear-cursor-tests-delete-window
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijk"
+       (let ((other (split-window-below)))
+         (select-window other)
+         (smear-cursor-tests--move (point-min))
+         (smear-cursor-tests--move (point-max))
+         (let ((active (smear-cursor-tests--active-p))
+               (timer smear-cursor--timer)
+               (overlays (mapcar #'car smear-cursor--entries)))
+           (delete-window other)
+           (run-hooks 'window-configuration-change-hook)
+           (list active (smear-cursor-tests--clean-p timer overlays)))))
+     '(t t))))
+
+(cort-deftest smear-cursor-tests-forget-idle-anchor-after-scroll
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijk\nsecond line\n"
+       (let* ((window (selected-window))
+              (next-line (line-beginning-position 2)))
+         (set-window-start window next-line)
+         (run-hook-with-args 'window-scroll-functions window next-line)
+         (set-window-start window (point-min))
+         (smear-cursor-tests--move (line-end-position))
+         (list smear-cursor--timer smear-cursor--entries)))
+     '(nil nil))))
+
+(cort-deftest smear-cursor-tests-minibuffer-boundary
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijk"
+       (list
+        (smear-cursor--context (minibuffer-window))
+        (mapcar
+         (lambda (hook)
+           (smear-cursor-tests--move (point-min))
+           (smear-cursor-tests--move (point-max))
+           (let ((active (smear-cursor-tests--active-p))
+                 (timer smear-cursor--timer)
+                 (overlays (mapcar #'car smear-cursor--entries)))
+             (run-hooks hook)
+             (list active (smear-cursor-tests--clean-p timer overlays))))
+         '(minibuffer-setup-hook minibuffer-exit-hook))))
+     '(nil ((t t) (t t))))))
+
+(define-derived-mode smear-cursor-tests--derived-mode text-mode "Smear Test"
+  "Provide a child of Text mode for testing exclusions.")
+
+(cort-deftest smear-cursor-tests-mode-exclusion
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijk"
+       (smear-cursor-tests--move (point-max))
+       (let ((active (smear-cursor-tests--active-p))
+             (timer smear-cursor--timer)
+             (overlays (mapcar #'car smear-cursor--entries))
+             (smear-cursor-excluded-modes '(text-mode)))
+         (smear-cursor-tests--derived-mode)
+         (let ((clean (smear-cursor-tests--clean-p timer overlays)))
+           (smear-cursor-tests--move (point-min))
+           (smear-cursor-tests--move (point-max))
+           (let ((excluded (not (or smear-cursor--previous smear-cursor--timer))))
+             (fundamental-mode)
+             (smear-cursor-tests--move (point-min))
+             (smear-cursor-tests--move (point-max))
+             (list active clean excluded (smear-cursor-tests--active-p))))))
+     '(t t t t))))
+
+(cort-deftest smear-cursor-tests-narrowing
+  '((:equal
+     (smear-cursor-tests--with-buffer "before\nabcdefghijkl\nafter"
+       (narrow-to-region (line-beginning-position 2) (line-end-position 2))
+       (set-window-start (selected-window) (point-min))
+       (smear-cursor-tests--move (point-min))
+       (smear-cursor-tests--move (point-max))
+       (let* ((timer smear-cursor--timer)
+              (overlays (mapcar #'car smear-cursor--entries))
+              (inside (and overlays
+                           (cl-every (lambda (overlay)
+                                       (<= (point-min) (overlay-start overlay)
+                                           (overlay-end overlay) (point-max)))
+                                     overlays))))
+         (widen)
+         (smear-cursor--erase)
+         (list inside (smear-cursor-tests--clean-p timer overlays))))
+     '(t t))))
+
+(cort-deftest smear-cursor-tests-horizontal-viewport
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijklmnopqrstuvwxyz"
+       (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) 8)))
+         (set-window-hscroll (selected-window) 8)
+         (smear-cursor-tests--move 10)
+         (smear-cursor-tests--move 15)
+         (let ((visible (mapcar (lambda (entry) (overlay-start (car entry)))
+                                smear-cursor--entries)))
+           (smear-cursor-tests--move 23)
+           (list visible smear-cursor--timer smear-cursor--entries))))
+     '((11 12 13 14) nil nil))))
+
+(cort-deftest smear-cursor-tests-wrapped-line
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijklmnopqrst\nabcdefghijk\n"
+       (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) 8)))
+         (let ((truncate-lines nil)
+               (truncate-partial-width-windows nil)
+               (to (+ (line-beginning-position 2) 4)))
+           (smear-cursor-tests--move (point-min))
+           (smear-cursor-tests--move to)
+           (list smear-cursor--timer smear-cursor--entries))))
+     '(nil nil))))
+
+(cort-deftest smear-cursor-tests-max-distance
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijklmnop"
+       (let ((smear-cursor-max-distance 5))
+         (smear-cursor-tests--move 7)
+         (let ((long-jump (smear-cursor-tests--active-p)))
+           (smear-cursor-tests--move 12)
+           (let ((short-jump (smear-cursor-tests--active-p))
+                 (smear-cursor-max-distance nil))
+             (smear-cursor-tests--move (point-min))
+             (list long-jump short-jump (smear-cursor-tests--active-p))))))
+     '(nil t t))))
+
+(cort-deftest smear-cursor-tests-stationary-and-disabled
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijk"
+       (let ((smear-cursor-min-distance 0))
+         (smear-cursor-tests--move (point-min))
+         (let ((stationary (smear-cursor-tests--active-p))
+               (smear-cursor-erase-interval 0))
+           (smear-cursor-tests--move (point-max))
+           (list stationary smear-cursor--timer smear-cursor--entries))))
+     '(nil nil nil))))
+
+(cort-deftest smear-cursor-tests-timer-creation-error
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijk"
+       (cl-letf (((symbol-function 'run-with-timer)
+                  (lambda (&rest _) (error "Simulated timer error"))))
+         (goto-char (point-max))
+         (let ((failed (condition-case nil
+                           (progn (smear-cursor--on-cursor-moved) nil)
+                         (error t))))
+           (list failed smear-cursor--timer smear-cursor--entries
+                 (overlays-in (point-min) (point-max))))))
+     '(t nil nil nil))))
 
 ;;; smear-cursor-tests.el ends here

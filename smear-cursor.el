@@ -40,13 +40,28 @@
   :link '(url-link :tag "Github" "https://github.com/conao3/smear-cursor.el"))
 
 (defcustom smear-cursor-erase-interval 0.01
-  "Interval in seconds between animation erase steps."
+  "Interval in seconds between animation erase steps.
+A nonpositive interval disables drawing."
   :type 'number
   :group 'smear-cursor)
 
 (defcustom smear-cursor-min-distance 3
   "Minimum cursor movement distance to trigger the smear effect."
   :type 'number
+  :group 'smear-cursor)
+
+(defcustom smear-cursor-max-distance nil
+  "Maximum cursor movement distance to animate, or nil for no extra limit.
+Like `smear-cursor-min-distance', this is measured in logical rows and
+text columns before aspect correction."
+  :type '(choice (const :tag "Use the viewport limit only" nil) number)
+  :group 'smear-cursor)
+
+(defcustom smear-cursor-excluded-modes nil
+  "Major modes in which to skip the smear effect.
+Modes derived from a listed mode are also skipped.  The minibuffer
+is always excluded."
+  :type '(repeat symbol)
   :group 'smear-cursor)
 
 (defcustom smear-cursor-aspect 2.0
@@ -113,42 +128,68 @@
   "Active timer for progressive smear erasure.")
 
 (defun smear-cursor--context (window)
-  "Return the buffer and viewport state of WINDOW."
-  (with-current-buffer (window-buffer window)
-    (list window (current-buffer) (window-start window) (window-hscroll window)
-          (buffer-chars-modified-tick) (point-min) (point-max))))
+  "Return the buffer and viewport state of eligible WINDOW, or nil."
+  (when (and (window-live-p window) (not (window-minibuffer-p window)))
+    (with-current-buffer (window-buffer window)
+      (unless (apply #'derived-mode-p smear-cursor-excluded-modes)
+        (list window (current-buffer) (window-start window)
+              (window-hscroll window) (window-vscroll window t)
+              (window-body-width window) (window-body-height window)
+              (buffer-chars-modified-tick) (point-min) (point-max)
+              major-mode tab-width truncate-lines)))))
 
 (defun smear-cursor--stop ()
   "Cancel the animation timer and remove all smear overlays."
   (when smear-cursor--timer
     (cancel-timer smear-cursor--timer)
     (setq smear-cursor--timer nil))
-  (let ((buffer (nth 2 smear-cursor--previous)))
-    (when (buffer-live-p buffer)
-      (with-current-buffer buffer
-        (remove-hook 'kill-buffer-hook #'smear-cursor--stop t)
-        (remove-hook 'change-major-mode-hook #'smear-cursor--stop t))))
   (dolist (entry smear-cursor--entries)
     (delete-overlay (car entry)))
   (setq smear-cursor--entries nil))
 
-(defun smear-cursor--check-context ()
-  "Stop any trail whose window or buffer has changed."
-  (when (and smear-cursor--entries
-             (not (equal (cdr smear-cursor--previous)
-                         (smear-cursor--context (selected-window)))))
-    (smear-cursor--stop)))
+(defun smear-cursor--reset ()
+  "Stop the animation and forget its cursor position and window."
+  (smear-cursor--stop)
+  (let ((buffer (nth 2 smear-cursor--previous)))
+    (setq smear-cursor--previous nil)
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (remove-hook 'kill-buffer-hook #'smear-cursor--reset t)
+        (remove-hook 'change-major-mode-hook #'smear-cursor--reset t)))))
+
+(defun smear-cursor--remember (position context)
+  "Remember cursor POSITION in CONTEXT and watch its buffer for changes."
+  (smear-cursor--reset)
+  (setq smear-cursor--previous (cons position context))
+  (with-current-buffer (nth 1 context)
+    (add-hook 'kill-buffer-hook #'smear-cursor--reset nil t)
+    (add-hook 'change-major-mode-hook #'smear-cursor--reset nil t)))
+
+(defun smear-cursor--check-window (&optional _frame)
+  "Forget the cursor if its window or viewport has changed.
+Redisplay can call this with a temporarily selected frame, so check
+the original window rather than comparing against the selected frame."
+  (when smear-cursor--previous
+    (let ((window (nth 1 smear-cursor--previous)))
+      (unless (and (window-live-p window)
+                   (eq window (frame-selected-window (window-frame window)))
+                   (equal (cdr smear-cursor--previous)
+                          (smear-cursor--context window)))
+        (smear-cursor--reset)))))
 
 (defun smear-cursor--on-scroll (window start)
-  "Stop the trail if WINDOW scrolls to a different START."
+  "Forget the cursor if WINDOW scrolls to a different START."
   (when (and (eq window (nth 1 smear-cursor--previous))
-             (or (not (eq (window-buffer window) (nth 2 smear-cursor--previous)))
-                 (not (eql start (nth 3 smear-cursor--previous)))))
-    (smear-cursor--stop)))
+             (not (and (equal start (nth 3 smear-cursor--previous))
+                       (equal (cdr smear-cursor--previous)
+                              (smear-cursor--context window)))))
+    (smear-cursor--reset)))
 
 (defun smear-cursor--erase ()
   "Erase approximately one third of the remaining smear overlays."
-  (smear-cursor--check-context)
+  (unless (eq (selected-window) (nth 1 smear-cursor--previous))
+    (smear-cursor--reset))
+  (smear-cursor--check-window)
   (let* ((total (length smear-cursor--entries))
          (count (min total (max 5 (ceiling total 3)))))
     (dotimes (_ count)
@@ -168,12 +209,11 @@ aspect-corrected distance components and LENGTH-SQUARED is their squared norm."
              (py (- y (* progress dy)))
              (px (- x (* progress dx)))
              (perpendicular (sqrt (+ (* py py) (* px px))))
-             (width (+ smear-cursor-tail-width
-                       (* progress (- smear-cursor-head-width smear-cursor-tail-width)))))
+             (tail (max 0.0 smear-cursor-tail-width))
+             (head (max 0.0 smear-cursor-head-width))
+             (width (+ tail (* progress (- head tail)))))
         (when (< perpendicular width)
-          (let* ((coverage (/ (- width perpendicular)
-                              (if (> smear-cursor-head-width 0)
-                                  smear-cursor-head-width smear-cursor-tail-width)))
+          (let* ((coverage (/ (- width perpendicular) (max head tail)))
                  (glyph (aref smear-cursor--eighth-blocks
                               (min 7 (round (* coverage 7.0)))))
                  (level (round (* (- 1.0 progress) (1- (length smear-cursor--faces)))))
@@ -186,13 +226,30 @@ aspect-corrected distance components and LENGTH-SQUARED is their squared norm."
 
 (defun smear-cursor--plain-cell-p ()
   "Return non-nil if replacing the character at point preserves a text cell."
-  (and (<= 32 (char-after) 126)
+  (and (char-after)
+       (<= 32 (char-after) 126)
        (not (memq (get-char-code-property (or (char-after (1+ (point))) 0)
                                          'general-category)
                   '(Mn Mc Me)))
        (not (get-char-property (point) 'composition))
        (not (get-char-property (point) 'display))
        (not (invisible-p (point)))))
+
+(defun smear-cursor--unwrapped-p (window top end last-row right)
+  "Return non-nil when rows through LAST-ROW can use logical coordinates.
+Check visible text from TOP to END in WINDOW, where RIGHT is the first
+column beyond the viewport.  Do not animate through a wrapped line."
+  (or truncate-lines (> (window-hscroll window) 0)
+      (and (not (window-full-width-p window))
+           (if (integerp truncate-partial-width-windows)
+               (< (window-total-width window) truncate-partial-width-windows)
+             truncate-partial-width-windows))
+      (save-excursion
+        (goto-char top)
+        (cl-loop for row from 0 to last-row
+                 while (< (point) end)
+                 always (save-excursion (< (move-to-column right) right))
+                 while (= 0 (forward-line 1))))))
 
 (defun smear-cursor--draw (window from to start end)
   "Draw a trail in WINDOW from FROM to TO within visible positions START and END."
@@ -207,18 +264,27 @@ aspect-corrected distance components and LENGTH-SQUARED is their squared norm."
            (dx (- c1 c0))
            (dy (* dr (float smear-cursor-aspect)))
            (length-squared (+ (* dy dy) (* dx dx)))
+           (distance-squared (+ (* dr dr) (* dx dx)))
            (width (window-body-width window))
            (height (window-body-height window))
+           (left (window-hscroll window))
+           (right (+ left width))
            (margin (min width (1+ (ceiling (max 0 smear-cursor-head-width
                                                 smear-cursor-tail-width)))))
            (first-row (max 0 (- (min r0 r1) margin)))
-           (last-row (+ (max r0 r1) margin))
-           (first-col (max (window-hscroll window) (- (min c0 c1) margin)))
-           (last-col (+ (max c0 c1) margin)))
-      (when (and (>= (+ (* dr dr) (* dx dx)) (expt smear-cursor-min-distance 2))
+           (last-row (min (1- height) (+ (max r0 r1) margin)))
+           (first-col (max left (- (min c0 c1) margin)))
+           (last-col (min (1- right) (+ (max c0 c1) margin))))
+      (when (and (> smear-cursor-aspect 0)
                  (> length-squared 0)
-                 (<= (abs dx) width)
-                 (<= (abs dr) height))
+                 (>= distance-squared (expt (max 0 smear-cursor-min-distance) 2))
+                 (or (null smear-cursor-max-distance)
+                     (and (>= smear-cursor-max-distance 0)
+                          (<= distance-squared (expt smear-cursor-max-distance 2))))
+                 (<= left (min c0 c1))
+                 (< (max c0 c1) right)
+                 (< (max r0 r1) height)
+                 (smear-cursor--unwrapped-p window top end last-row right))
         (goto-char top)
         (forward-line first-row)
         (cl-loop for row from first-row to last-row
@@ -235,35 +301,44 @@ aspect-corrected distance components and LENGTH-SQUARED is their squared norm."
                      (forward-char)))
                  while (= 0 (forward-line 1)))))))
 
+(defun smear-cursor--animate (window from to)
+  "Start the trail in WINDOW from FROM to TO if both positions are visible."
+  (when (and (numberp smear-cursor-erase-interval)
+             (> smear-cursor-erase-interval 0))
+    (with-current-buffer (window-buffer window)
+      (let* ((end (window-end window t))
+             (start (max (point-min) (window-start window)))
+             (end (and end (min end (point-max)))))
+        (when (and end
+                   (equal (cdr smear-cursor--previous) (smear-cursor--context window))
+                   (<= start from end) (<= start to end))
+          (unwind-protect
+              (progn
+                (smear-cursor--draw window from to start end)
+                (when smear-cursor--entries
+                  (setq smear-cursor--entries
+                        (sort smear-cursor--entries (lambda (a b) (< (cdr a) (cdr b)))))
+                  (setq smear-cursor--timer
+                        (run-with-timer smear-cursor-erase-interval
+                                        smear-cursor-erase-interval
+                                        #'smear-cursor--erase))))
+            (unless smear-cursor--timer
+              (smear-cursor--stop))))))))
+
 (defun smear-cursor--on-cursor-moved ()
   "Detect cursor movement and render a smear trail in the selected window."
   (let* ((window (selected-window))
-         (position (window-point window))
          (context (smear-cursor--context window))
-         (previous (car smear-cursor--previous))
-         (same-context (equal context (cdr smear-cursor--previous))))
-    (unless (and same-context (= position previous))
+         (position (window-point window))
+         (previous (car smear-cursor--previous)))
+    (cond
+     ((null context) (smear-cursor--reset))
+     ((not (equal context (cdr smear-cursor--previous)))
+      (smear-cursor--remember position context))
+     ((/= position previous)
       (smear-cursor--stop)
-      (setq smear-cursor--previous (cons position context))
-      (when (and same-context (not (window-minibuffer-p window)))
-        (with-current-buffer (window-buffer window)
-          (let ((start (window-start window))
-                (end (window-end window t)))
-            (when (and end (<= start previous end) (<= start position end))
-              (unwind-protect
-                  (progn
-                    (smear-cursor--draw window previous position start end)
-                    (when smear-cursor--entries
-                      (setq smear-cursor--entries
-                            (sort smear-cursor--entries (lambda (a b) (< (cdr a) (cdr b)))))
-                      (add-hook 'kill-buffer-hook #'smear-cursor--stop nil t)
-                      (add-hook 'change-major-mode-hook #'smear-cursor--stop nil t)
-                      (setq smear-cursor--timer
-                            (run-with-timer smear-cursor-erase-interval
-                                            smear-cursor-erase-interval
-                                            #'smear-cursor--erase))))
-                (unless smear-cursor--timer
-                  (smear-cursor--stop))))))))))
+      (setcar smear-cursor--previous position)
+      (smear-cursor--animate window previous position)))))
 
 ;;;###autoload
 (define-minor-mode smear-cursor-mode
@@ -274,13 +349,20 @@ aspect-corrected distance components and LENGTH-SQUARED is their squared norm."
       (progn
         (add-hook 'post-command-hook #'smear-cursor--on-cursor-moved)
         (add-hook 'window-scroll-functions #'smear-cursor--on-scroll)
-        (add-hook 'window-configuration-change-hook #'smear-cursor--check-context)
+        (add-hook 'window-configuration-change-hook #'smear-cursor--check-window)
+        (when (boundp 'window-selection-change-functions)
+          (add-hook 'window-selection-change-functions #'smear-cursor--check-window))
+        (add-hook 'minibuffer-setup-hook #'smear-cursor--reset)
+        (add-hook 'minibuffer-exit-hook #'smear-cursor--reset)
         (smear-cursor--on-cursor-moved))
     (remove-hook 'post-command-hook #'smear-cursor--on-cursor-moved)
     (remove-hook 'window-scroll-functions #'smear-cursor--on-scroll)
-    (remove-hook 'window-configuration-change-hook #'smear-cursor--check-context)
-    (smear-cursor--stop)
-    (setq smear-cursor--previous nil)))
+    (remove-hook 'window-configuration-change-hook #'smear-cursor--check-window)
+    (when (boundp 'window-selection-change-functions)
+      (remove-hook 'window-selection-change-functions #'smear-cursor--check-window))
+    (remove-hook 'minibuffer-setup-hook #'smear-cursor--reset)
+    (remove-hook 'minibuffer-exit-hook #'smear-cursor--reset)
+    (smear-cursor--reset)))
 
 (provide 'smear-cursor)
 
