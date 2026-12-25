@@ -165,6 +165,16 @@ is always excluded."
     (add-hook 'kill-buffer-hook #'smear-cursor--reset nil t)
     (add-hook 'change-major-mode-hook #'smear-cursor--reset nil t)))
 
+(defun smear-cursor--clean-clone ()
+  "Remove trail overlays and local hooks copied into a cloned indirect buffer."
+  (save-restriction
+    (widen)
+    (dolist (overlay (overlays-in (point-min) (point-max)))
+      (when (overlay-get overlay 'smear-cursor)
+        (delete-overlay overlay))))
+  (remove-hook 'kill-buffer-hook #'smear-cursor--reset t)
+  (remove-hook 'change-major-mode-hook #'smear-cursor--reset t))
+
 (defun smear-cursor--check-window (&optional _frame)
   "Forget the cursor if its window or viewport has changed.
 Redisplay can call this with a temporarily selected frame, so check
@@ -218,6 +228,7 @@ aspect-corrected distance components and LENGTH-SQUARED is their squared norm."
                               (min 7 (round (* coverage 7.0)))))
                  (level (round (* (- 1.0 progress) (1- (length smear-cursor--faces)))))
                  (overlay (make-overlay (point) (1+ (point)))))
+            (overlay-put overlay 'smear-cursor t)
             (overlay-put overlay 'window window)
             (overlay-put overlay 'evaporate t)
             (overlay-put overlay 'display
@@ -251,6 +262,14 @@ column beyond the viewport.  Do not animate through a wrapped line."
                  always (save-excursion (< (move-to-column right) right))
                  while (= 0 (forward-line 1))))))
 
+(defun smear-cursor--text-width (window)
+  "Return the columns available for text in selected WINDOW.
+Exclude the columns occupied by line numbers."
+  (- (window-body-width window)
+     (if display-line-numbers
+         (ceiling (line-number-display-width 'columns))
+       0)))
+
 (defun smear-cursor--draw (window from to start end)
   "Draw a trail in WINDOW from FROM to TO within visible positions START and END."
   (save-excursion
@@ -265,7 +284,7 @@ column beyond the viewport.  Do not animate through a wrapped line."
            (dy (* dr (float smear-cursor-aspect)))
            (length-squared (+ (* dy dy) (* dx dx)))
            (distance-squared (+ (* dr dr) (* dx dx)))
-           (width (window-body-width window))
+           (width (smear-cursor--text-width window))
            (height (window-body-height window))
            (left (window-hscroll window))
            (right (+ left width))
@@ -352,6 +371,7 @@ column beyond the viewport.  Do not animate through a wrapped line."
         (add-hook 'window-configuration-change-hook #'smear-cursor--check-window)
         (when (boundp 'window-selection-change-functions)
           (add-hook 'window-selection-change-functions #'smear-cursor--check-window))
+        (add-hook 'clone-indirect-buffer-hook #'smear-cursor--clean-clone)
         (add-hook 'minibuffer-setup-hook #'smear-cursor--reset)
         (add-hook 'minibuffer-exit-hook #'smear-cursor--reset)
         (smear-cursor--on-cursor-moved))
@@ -360,9 +380,15 @@ column beyond the viewport.  Do not animate through a wrapped line."
     (remove-hook 'window-configuration-change-hook #'smear-cursor--check-window)
     (when (boundp 'window-selection-change-functions)
       (remove-hook 'window-selection-change-functions #'smear-cursor--check-window))
+    (remove-hook 'clone-indirect-buffer-hook #'smear-cursor--clean-clone)
     (remove-hook 'minibuffer-setup-hook #'smear-cursor--reset)
     (remove-hook 'minibuffer-exit-hook #'smear-cursor--reset)
     (smear-cursor--reset)))
+
+(defun smear-cursor-unload-function ()
+  "Disable `smear-cursor-mode' and continue standard feature unloading."
+  (smear-cursor-mode -1)
+  nil)
 
 (provide 'smear-cursor)
 

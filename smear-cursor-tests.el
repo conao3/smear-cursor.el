@@ -312,4 +312,52 @@
                  (overlays-in (point-min) (point-max))))))
      '(t nil nil nil))))
 
+(cort-deftest smear-cursor-tests-unload
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijk"
+       (smear-cursor-tests--move (point-max))
+       (let ((active (smear-cursor-tests--active-p))
+             (timer smear-cursor--timer)
+             (overlays (mapcar #'car smear-cursor--entries)))
+         (list active
+               (smear-cursor-unload-function)
+               smear-cursor-mode
+               (and (boundp 'window-selection-change-functions)
+                    (memq #'smear-cursor--check-window
+                          window-selection-change-functions))
+               (smear-cursor-tests--clean-p timer overlays))))
+     '(t nil nil nil t))))
+
+(cort-deftest smear-cursor-tests-clone-indirect-buffer
+  '((:equal
+     (smear-cursor-tests--with-buffer "abcdefghijk"
+       (smear-cursor-tests--move (point-max))
+       (let ((clone (clone-indirect-buffer nil nil)))
+         (unwind-protect
+             (list (with-current-buffer clone
+                     (list (overlays-in (point-min) (point-max))
+                           (memq #'smear-cursor--reset kill-buffer-hook)
+                           (memq #'smear-cursor--reset change-major-mode-hook)))
+                   (smear-cursor-tests--active-p)
+                   (cl-every (lambda (entry) (overlay-buffer (car entry)))
+                             smear-cursor--entries))
+           (kill-buffer clone))))
+     '((nil nil nil) t t))))
+
+(cort-deftest smear-cursor-tests-line-number-wrapping
+  '((:equal
+     (smear-cursor-tests--with-buffer
+         (concat (make-string 78 ?a) "\n" (make-string 40 ?b) "\n")
+       (cl-letf (((symbol-function 'line-number-display-width) (lambda (&rest _) 4.0)))
+         (let ((truncate-lines nil)
+               (truncate-partial-width-windows nil)
+               (to (+ (line-beginning-position 2) 20)))
+           (mapcar (lambda (numbers)
+                     (setq display-line-numbers numbers)
+                     (smear-cursor-tests--move (point-min))
+                     (smear-cursor-tests--move to)
+                     (smear-cursor-tests--active-p))
+                   '(nil t)))))
+     '(t nil))))
+
 ;;; smear-cursor-tests.el ends here
