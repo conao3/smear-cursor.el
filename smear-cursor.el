@@ -249,7 +249,9 @@ aspect-corrected distance components and LENGTH-SQUARED is their squared norm."
 (defun smear-cursor--unwrapped-p (window top end last-row right)
   "Return non-nil when rows through LAST-ROW can use logical coordinates.
 Check visible text from TOP to END in WINDOW, where RIGHT is the first
-column beyond the viewport.  Do not animate through a wrapped line."
+column beyond the viewport.  Do not animate through a wrapped line.
+Subtract the width of a string `line-prefix', and treat a line with any
+other kind of prefix as wrapped."
   (or truncate-lines (> (window-hscroll window) 0)
       (and (not (window-full-width-p window))
            (if (integerp truncate-partial-width-windows)
@@ -259,7 +261,13 @@ column beyond the viewport.  Do not animate through a wrapped line."
         (goto-char top)
         (cl-loop for row from 0 to last-row
                  while (< (point) end)
-                 always (save-excursion (< (move-to-column right) right))
+                 always (let* ((prefix (or (get-char-property (point) 'line-prefix)
+                                           line-prefix))
+                               (limit (cond ((null prefix) right)
+                                            ((stringp prefix)
+                                             (- right (string-width prefix)))
+                                            (t 0))))
+                          (save-excursion (< (move-to-column right) limit)))
                  while (= 0 (forward-line 1))))))
 
 (defun smear-cursor--text-width (window)
@@ -270,11 +278,25 @@ Exclude the columns occupied by line numbers."
          (ceiling (line-number-display-width 'columns))
        0)))
 
+(defun smear-cursor--simple-row-p ()
+  "Return non-nil if plain cells on the row at point are one column wide.
+Point must be at the beginning of the row.  Display tables and display,
+invisible or composition properties can change the width of a cell."
+  (let ((eol (line-end-position)))
+    (and (not (or buffer-display-table standard-display-table
+                  (window-display-table)))
+         (cl-loop for prop in '(display invisible composition)
+                  always (and (null (get-char-property (point) prop))
+                              (null (get-char-property eol prop))
+                              (= eol (next-single-char-property-change
+                                      (point) prop nil eol)))))))
+
 (defun smear-cursor--draw (window from to start end)
   "Draw a trail in WINDOW from FROM to TO within visible positions START and END."
   (save-excursion
     (goto-char start)
-    (let* ((top (line-beginning-position))
+    (let* ((inhibit-field-text-motion t)
+           (top (line-beginning-position))
            (r0 (progn (goto-char from) (count-lines top (line-beginning-position))))
            (c0 (current-column))
            (r1 (progn (goto-char to) (count-lines top (line-beginning-position))))
@@ -309,15 +331,36 @@ Exclude the columns occupied by line numbers."
         (cl-loop for row from first-row to last-row
                  while (< (point) end) do
                  (save-excursion
-                   (move-to-column first-col)
-                   (while (and (< (point) end) (not (eolp))
-                               (<= (current-column) last-col))
-                     (when (and (>= (point) start)
-                                (/= (point) from) (/= (point) to)
-                                (smear-cursor--plain-cell-p))
-                       (smear-cursor--draw-cell window row (current-column)
-                                                r0 c0 dy dx length-squared))
-                     (forward-char)))
+                   ;; On a simple row, visit only the columns the trail can reach.
+                   (let* ((fast (smear-cursor--simple-row-p))
+                          (reach (max 0.0 smear-cursor-head-width
+                                      smear-cursor-tail-width))
+                          (y (* (- row r0) (float smear-cursor-aspect)))
+                          (ta (if (= dy 0) 0.0
+                                (max 0.0 (min 1.0 (/ (- y reach) dy)))))
+                          (tb (if (= dy 0) 1.0
+                                (max 0.0 (min 1.0 (/ (+ y reach) dy)))))
+                          (xa (* ta dx))
+                          (xb (* tb dx))
+                          (first-col
+                           (if fast
+                               (max first-col (+ c0 (floor (- (min xa xb) reach))))
+                             first-col))
+                          (last-col
+                           (if fast
+                               (min last-col (+ c0 (ceiling (+ (max xa xb) reach))))
+                             last-col))
+                          (col (progn (move-to-column first-col) (current-column))))
+                     (while (and (< (point) end) (not (eolp)) (<= col last-col))
+                       (let ((plain (and (>= (point) start)
+                                         (/= (point) from) (/= (point) to)
+                                         (smear-cursor--plain-cell-p))))
+                         (when plain
+                           (smear-cursor--draw-cell window row col
+                                                    r0 c0 dy dx length-squared))
+                         (forward-char)
+                         (setq col (if (and fast plain) (1+ col)
+                                     (current-column)))))))
                  while (= 0 (forward-line 1)))))))
 
 (defun smear-cursor--animate (window from to)

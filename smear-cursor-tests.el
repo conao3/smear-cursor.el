@@ -360,4 +360,36 @@
                    '(nil t)))))
      '(t nil))))
 
+(cort-deftest smear-cursor-tests-field-boundary
+  '((:equal
+     (mapcar
+      (lambda (prompt)
+        (smear-cursor-tests--with-buffer (concat prompt "abcdefghijklmnopqrstuvwxyz")
+          (mapcar (lambda (range)
+                    (smear-cursor-tests--move (car range))
+                    (smear-cursor-tests--move (cdr range))
+                    (sort (mapcar (lambda (entry) (overlay-start (car entry)))
+                                  smear-cursor--entries)
+                          #'<))
+                  '((1 . 25) (10 . 30)))))
+      (list "prompt> " (propertize "prompt> " 'field 'output 'rear-nonsticky t)))
+     (let ((trails (list (number-sequence 2 24) (number-sequence 11 29))))
+       (list trails trails)))))
+
+(cort-deftest smear-cursor-tests-line-prefix-wrapping
+  '((:equal
+     (smear-cursor-tests--with-buffer
+         (concat (make-string 74 ?a) "\n" (make-string 40 ?b) "\n")
+       (let ((truncate-lines nil)
+             (truncate-partial-width-windows nil)
+             (to (+ (line-beginning-position 2) 20)))
+         (mapcar (lambda (width)
+                   (put-text-property (point-min) (point-max)
+                                      'line-prefix (make-string width ?\s))
+                   (smear-cursor-tests--move (point-min))
+                   (smear-cursor-tests--move to)
+                   (smear-cursor-tests--active-p))
+                 '(0 5 10))))
+     '(t t nil))))
+
 ;;; smear-cursor-tests.el ends here
